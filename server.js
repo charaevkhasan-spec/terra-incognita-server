@@ -112,11 +112,13 @@ io.on('connection', socket => {
       name: String(data.name || 'Мой сервер').slice(0, 28),
       password: String(data.password || '').slice(0, 32),
       max,
-      seed: String(data.seed || '').slice(0, 32),
+      seed: String(data.seed || String(crypto.randomInt(1, 1000000000))).slice(0, 32),
       mode: data.mode === 'creative' ? 'creative' : 'survival',
       owner: socket.id,
       players: new Set([socket.id]),
       messages: [],
+      patches: new Map(),
+      mobs: [],
       created: Date.now()
     };
 
@@ -131,7 +133,8 @@ io.on('connection', socket => {
         name: room.name,
         max: room.max,
         seed: room.seed,
-        mode: room.mode
+        mode: room.mode,
+        owner: room.owner
       }
     });
 
@@ -175,7 +178,8 @@ io.on('connection', socket => {
         name: room.name,
         max: room.max,
         seed: room.seed,
-        mode: room.mode
+        mode: room.mode,
+        owner: room.owner
       },
       players: roomPlayers(room)
     });
@@ -232,6 +236,67 @@ io.on('connection', socket => {
       'player:update',
       Object.assign({ id: socket.id }, p)
     );
+  });
+
+
+  // Общие изменения тайлов хранятся в комнате и рассылаются всем участникам.
+  socket.on('world:patch', patch => {
+    const room = rooms.get(socket.data.roomId);
+    if (!room || !patch || typeof patch.dim !== 'string') return;
+    const x = Math.trunc(Number(patch.x)), y = Math.trunc(Number(patch.y));
+    if (!Number.isFinite(x) || !Number.isFinite(y) || Math.abs(x) > 1e7 || Math.abs(y) > 1e7) return;
+    if (patch.type === 'damage') {
+      const hp = Number(patch.hp);
+      if (!Number.isFinite(hp)) return;
+      const clean = { type: 'damage', dim: patch.dim.slice(0, 16), x, y, hp };
+      room.patches.set(clean.dim + '|' + x + ',' + y, clean);
+      if (room.patches.size > 12000) room.patches.delete(room.patches.keys().next().value);
+      io.to(room.id).emit('world:patch', clean);
+      return;
+    }
+    if (patch.type !== 'tile') return;
+    const clean = { type: 'tile', dim: patch.dim.slice(0, 16), x, y };
+    for (const k of ['g','o','m','f']) if (Number.isInteger(patch[k])) clean[k] = patch[k];
+    room.patches.set(clean.dim + '|' + x + ',' + y, clean);
+    if (room.patches.size > 12000) room.patches.delete(room.patches.keys().next().value);
+    io.to(room.id).emit('world:patch', clean);
+  });
+
+  socket.on('world:mobhit', hit => {
+    const room = rooms.get(socket.data.roomId);
+    if (!room || !hit || typeof hit.id !== 'string') return;
+    if (room.owner === socket.id) return;
+    const owner = io.sockets.sockets.get(room.owner);
+    if (owner) owner.emit('world:mobhit', {
+      id: hit.id.slice(0, 48),
+      dmg: Math.max(0, Math.min(500, Number(hit.dmg) || 0)),
+      opts: hit.opts && typeof hit.opts === 'object' ? hit.opts : {}
+    });
+  });
+
+  // Только владелец комнаты управляет популяцией существ.
+  socket.on('world:mobs', list => {
+    const room = rooms.get(socket.data.roomId);
+    if (!room || room.owner !== socket.id || !Array.isArray(list)) return;
+    room.mobs = list.slice(0, 100).filter(m =>
+      m && typeof m.key === 'string' &&
+      Number.isFinite(m.x) && Number.isFinite(m.y) &&
+      Number.isFinite(m.hp)
+    ).map(m => ({
+      id: String(m.id).slice(0, 48), key: m.key.slice(0, 48),
+      x: m.x, y: m.y, hp: m.hp, maxhp: m.maxhp,
+      ang: Number(m.ang) || 0, tamed: !!m.tamed, age: Number(m.age) || 1,
+      fedT: Number(m.fedT) || 0, sheared: Number(m.sheared) || 0,
+      dim: String(m.dim || 'o').slice(0, 16)
+    }));
+    socket.to(room.id).emit('world:mobs', room.mobs);
+  });
+
+  socket.on('world:sync', () => {
+    const room = rooms.get(socket.data.roomId);
+    if (!room) return;
+    socket.emit('world:snapshot', [...room.patches.values()]);
+    socket.emit('world:mobs', room.mobs || []);
   });
 
   // Отправка сообщения в чат.
