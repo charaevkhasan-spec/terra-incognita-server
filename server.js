@@ -57,7 +57,8 @@ function roomPlayers(room) {
       x: p.x,
       y: p.y,
       face: p.face,
-      held: p.held || null
+      held: p.held || null,
+      dim: p.dim || 'o'
     } : null;
   }).filter(Boolean);
 }
@@ -122,7 +123,8 @@ io.on('connection', socket => {
     x: 0,
     y: 0,
     face: { x: 1, y: 0 },
-    held: null
+    held: null,
+    dim: 'o'
   });
 
   socket.emit('server:list', publicRooms());
@@ -146,6 +148,8 @@ io.on('connection', socket => {
       patches: new Map(),
       items: new Map(),
       mobs: [],
+      entities: new Map(),
+      clock: null,
       created: Date.now()
     };
 
@@ -212,6 +216,9 @@ io.on('connection', socket => {
     });
 
     socket.emit('chat:history', room.messages || []);
+    socket.emit('world:snapshot', [...room.patches.values()]);
+    socket.emit('world:entities', [...(room.entities || new Map()).values()]);
+    if (room.clock) socket.emit('world:clock', room.clock);
 
     socket.to(id).emit(
       'player:update',
@@ -241,6 +248,7 @@ io.on('connection', socket => {
 
     p.x = x;
     p.y = y;
+    p.dim = String(data.dim || 'o').slice(0, 16);
     p.name = String(data.name || 'Игрок').slice(0, 20);
 
     if (
@@ -287,6 +295,68 @@ io.on('connection', socket => {
     room.patches.set(clean.dim + '|' + x + ',' + y, clean);
     if (room.patches.size > 12000) room.patches.delete(room.patches.keys().next().value);
     io.to(room.id).emit('world:patch', clean);
+  });
+
+  // Общие динамические сущности: мобов, NPC, лут, транспорт и снаряды
+  // симулирует только владелец комнаты; сервер хранит последний снимок.
+  socket.on('world:entities', list => {
+    const room = rooms.get(socket.data.roomId);
+    if (!room || room.owner !== socket.id || !Array.isArray(list)) return;
+    if (!room.entities) room.entities = new Map();
+    const next = new Map();
+    for (const raw of list.slice(0, 2500)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const id = String(raw.id || '');
+      const kind = String(raw.k || '');
+      const x = Number(raw.x), y = Number(raw.y);
+      if (!id || id.length > 100 || !['mob','npc','drop','veh','proj','tnt'].includes(kind)) continue;
+      if (!Number.isFinite(x) || !Number.isFinite(y) || Math.abs(x) > 1e7 || Math.abs(y) > 1e7) continue;
+      let clean;
+      try { clean = JSON.parse(JSON.stringify(raw)); } catch (_) { continue; }
+      if (JSON.stringify(clean).length > 12000) continue;
+      clean.id = id;
+      clean.k = kind;
+      clean.x = x;
+      clean.y = y;
+      clean.dim = String(raw.dim || 'o').slice(0, 16);
+      next.set(id, clean);
+    }
+    room.entities = next;
+    socket.to(room.id).emit('world:entities', [...next.values()]);
+  });
+
+  socket.on('world:entityRemove', raw => {
+    const room = rooms.get(socket.data.roomId);
+    if (!room || !raw || raw.id === undefined) return;
+    const id = String(raw.id);
+    if (!room.entities || !room.entities.has(id)) return;
+    room.entities.delete(id);
+    io.to(room.id).emit('world:entityRemove', { id, kind: String(raw.kind || '').slice(0, 16) });
+  });
+
+  socket.on('world:clock', raw => {
+    const room = rooms.get(socket.data.roomId);
+    if (!room || room.owner !== socket.id || !raw || !Number.isFinite(Number(raw.gt))) return;
+    room.clock = {
+      gt: Number(raw.gt), wx: String(raw.wx || 'clear').slice(0, 24),
+      wxT: Number(raw.wxT) || 90, seed: String(raw.seed || room.seed).slice(0, 32),
+      dim: String(raw.dim || 'o').slice(0, 16)
+    };
+    socket.to(room.id).emit('world:clock', room.clock);
+  });
+
+  // Ближний PvP-удар: цель должна быть в той же комнате и измерении.
+  socket.on('pvp:hit', raw => {
+    const room = rooms.get(socket.data.roomId);
+    if (!room || !raw || typeof raw.targetId !== 'string' || raw.targetId === socket.id) return;
+    const attacker = players.get(socket.id);
+    const target = players.get(raw.targetId);
+    if (!attacker || !target || !room.players.has(raw.targetId)) return;
+    if ((attacker.dim || 'o') !== (target.dim || 'o')) return;
+    const distance = Math.hypot((attacker.x || 0) - (target.x || 0), (attacker.y || 0) - (target.y || 0));
+    if (distance > 3.2) return;
+    const dmg = Math.max(1, Math.min(80, Number(raw.dmg) || 0));
+    io.to(raw.targetId).emit('pvp:damage', { dmg, from: socket.id });
   });
 
   socket.on('world:mobhit', hit => {
