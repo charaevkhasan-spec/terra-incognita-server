@@ -58,6 +58,7 @@ function roomPlayers(room) {
       y: p.y,
       face: p.face,
       held: p.held || null,
+      profile: p.profile || null,
       dim: p.dim || 'o'
     } : null;
   }).filter(Boolean);
@@ -124,7 +125,8 @@ io.on('connection', socket => {
     y: 0,
     face: { x: 1, y: 0 },
     held: null,
-    dim: 'o'
+    dim: 'o',
+    profile: null
   });
 
   socket.emit('server:list', publicRooms());
@@ -150,6 +152,8 @@ io.on('connection', socket => {
       mobs: [],
       entities: new Map(),
       chests: new Map(),
+      chestRevs: new Map(),
+      chestOps: new Map(),
       clock: null,
       created: Date.now()
     };
@@ -220,7 +224,7 @@ io.on('connection', socket => {
     socket.emit('world:snapshot', [...room.patches.values()]);
     socket.emit('world:entities', [...(room.entities || new Map()).values()]);
     socket.emit('world:items', [...(room.items || new Map()).values()].map(item => ({ action: 'upsert', ...item })));
-    socket.emit('world:chests', [...(room.chests || new Map()).entries()].map(([key, inv]) => ({ key, inv })));
+    socket.emit('world:chests', [...(room.chests || new Map()).entries()].map(([key, inv]) => ({ key, inv, rev: (room.chestRevs || new Map()).get(key) || 0 })));
     if (room.clock) socket.emit('world:clock', room.clock);
 
     socket.to(id).emit(
@@ -252,7 +256,18 @@ io.on('connection', socket => {
     p.x = x;
     p.y = y;
     p.dim = String(data.dim || 'o').slice(0, 16);
-    p.name = String(data.name || 'Игрок').slice(0, 20);
+    p.name = String(data.name || 'Игрок').replace(/[<>]/g, '').slice(0, 20);
+    if (data.profile && typeof data.profile === 'object') {
+      const color = v => /^#[0-9a-fA-F]{6}$/.test(String(v || '')) ? String(v) : null;
+      const style = ['short', 'long', 'hood', 'bald'].includes(data.profile.hairStyle) ? data.profile.hairStyle : 'short';
+      p.profile = {
+        skin: color(data.profile.skin) || '#e8c09a',
+        hair: color(data.profile.hair) || '#5a3a20',
+        shirt: color(data.profile.shirt) || '#4a7ab0',
+        pants: color(data.profile.pants) || '#303d58',
+        hairStyle: style
+      };
+    }
 
     if (
       data.face &&
@@ -337,37 +352,103 @@ io.on('connection', socket => {
     io.to(room.id).emit('world:entityRemove', { id, kind: String(raw.kind || '').slice(0, 16) });
   });
 
-  // Shared chest contents for all members of a room.
-  // State is held in memory and is reset when the room/server is closed.
+  // Server-authoritative chest transactions. A revision prevents stale clients
+  // from overwriting newer contents; op IDs make retries idempotent.
   socket.on('chest:get', raw => {
     const room = rooms.get(socket.data.roomId);
     if (!room || !raw || typeof raw.key !== 'string') return;
     const key = raw.key.slice(0, 100);
-    if (!room.chests || !room.chests.has(key)) {
+    if (!room.chests.has(key)) {
       socket.emit('chest:missing', { key });
       return;
     }
-    socket.emit('chest:state', { key, inv: room.chests.get(key) });
+    socket.emit('chest:state', { key, inv: room.chests.get(key), rev: room.chestRevs.get(key) || 0 });
   });
 
-  socket.on('chest:set', raw => {
+  // First initialization wins. A second player's late initialization can never
+  // replace a chest that another player has already initialized or modified.
+  socket.on('chest:init', raw => {
     const room = rooms.get(socket.data.roomId);
     if (!room || !raw || typeof raw.key !== 'string' || !Array.isArray(raw.inv)) return;
     const key = raw.key.slice(0, 100);
-    const inv = raw.inv.slice(0, 60).map(slot => {
-      if (!slot || typeof slot !== 'object') return null;
-      const i = Math.trunc(Number(slot.i));
-      const n = Math.trunc(Number(slot.n));
-      const d = slot.d === undefined ? undefined : Number(slot.d);
-      if (!Number.isInteger(i) || i < 1 || i > 10000 || !Number.isInteger(n) || n < 1 || n > 9999) return null;
-      const clean = { i, n };
-      if (Number.isFinite(d)) clean.d = Math.max(0, Math.min(100000, d));
-      return clean;
-    });
-    if (!room.chests) room.chests = new Map();
-    room.chests.set(key, inv);
-    if (room.chests.size > 2000) room.chests.delete(room.chests.keys().next().value);
-    io.to(room.id).emit('chest:state', { key, inv });
+    if (!room.chests.has(key)) {
+      const inv = raw.inv.slice(0, 60).map(slot => {
+        if (!slot || typeof slot !== 'object') return null;
+        const i = Math.trunc(Number(slot.i)), n = Math.trunc(Number(slot.n));
+        const d = slot.d === undefined ? undefined : Number(slot.d);
+        if (!Number.isInteger(i) || i < 1 || i > 10000 || !Number.isInteger(n) || n < 1 || n > 9999) return null;
+        const clean = { i, n };
+        if (Number.isFinite(d)) clean.d = Math.max(0, Math.min(100000, d));
+        return clean;
+      });
+      room.chests.set(key, inv);
+      room.chestRevs.set(key, 1);
+      io.to(room.id).emit('chest:state', { key, inv, rev: 1 });
+    }
+    socket.emit('chest:state', { key, inv: room.chests.get(key), rev: room.chestRevs.get(key) || 0 });
+  });
+
+  socket.on('chest:move', raw => {
+    const room = rooms.get(socket.data.roomId);
+    if (!room || !raw || typeof raw.key !== 'string' || typeof raw.opId !== 'string') return;
+    const key = raw.key.slice(0, 100), opId = raw.opId.slice(0, 120);
+    if (!opId) return;
+    if (!room.chests.has(key)) { socket.emit('chest:missing', { key }); return; }
+    if (!room.chestOps) room.chestOps = new Map();
+    const cached = room.chestOps.get(opId);
+    if (cached) { socket.emit('chest:result', cached); return; }
+    const inv = room.chests.get(key);
+    const action = raw.action;
+    let result = { ok: false, opId, key, action, error: 'Операция не выполнена.' };
+    if (action === 'take') {
+      const slot = Math.trunc(Number(raw.slot));
+      if (slot >= 0 && slot < inv.length && inv[slot]) {
+        const item = inv[slot];
+        inv[slot] = null;
+        result = { ok: true, opId, key, action, item: { ...item }, slot };
+      } else result.error = 'Предмет уже забрали или ячейка пуста.';
+    } else if (action === 'put') {
+      const item = raw.item;
+      const i = Math.trunc(Number(item && item.i));
+      const n = Math.trunc(Number(item && item.n));
+      const maxStack = Math.max(1, Math.min(9999, Math.trunc(Number(raw.maxStack) || 1)));
+      const d = item && item.d === undefined ? undefined : Number(item && item.d);
+      if (Number.isInteger(i) && i > 0 && i <= 10000 && Number.isInteger(n) && n > 0 && n <= 9999) {
+        let remaining = n;
+        if (maxStack > 1 && !item.e) {
+          for (const slot of inv) {
+            if (slot && slot.i === i && !slot.e && slot.d === d && slot.n < maxStack) {
+              const moved = Math.min(remaining, maxStack - slot.n);
+              slot.n += moved; remaining -= moved;
+              if (!remaining) break;
+            }
+          }
+        }
+        if (remaining > 0) {
+          const empty = inv.findIndex(slot => !slot);
+          if (empty >= 0) {
+            const moved = Math.min(remaining, maxStack);
+            const clean = { i, n: moved };
+            if (Number.isFinite(d)) clean.d = Math.max(0, Math.min(100000, d));
+            inv[empty] = clean;
+            remaining -= moved;
+          }
+        }
+        const accepted = n - remaining;
+        if (accepted > 0) result = { ok: true, opId, key, action, accepted, itemIndex: i };
+        else result.error = 'Хранилище полно.';
+      }
+    }
+    if (result.ok) {
+      const rev = (room.chestRevs.get(key) || 0) + 1;
+      room.chestRevs.set(key, rev);
+      result.rev = rev;
+      result.inv = inv.map(slot => slot ? { ...slot } : null);
+      io.to(room.id).emit('chest:state', { key, inv: result.inv, rev });
+    }
+    room.chestOps.set(opId, result);
+    if (room.chestOps.size > 5000) room.chestOps.delete(room.chestOps.keys().next().value);
+    socket.emit('chest:result', result);
   });
 
   socket.on('world:clock', raw => {
