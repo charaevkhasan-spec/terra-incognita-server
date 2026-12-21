@@ -60,7 +60,8 @@ function roomPlayers(room) {
       held: p.held || null,
       dim: p.dim || 'o',
       profile: p.profile || null,
-      state: p.state || null
+      state: p.state || null,
+      netSeq: p.netSeq || 0
     } : null;
   }).filter(Boolean);
 }
@@ -125,6 +126,7 @@ io.on('connection', socket => {
     x: 0,
     y: 0,
     face: { x: 1, y: 0 },
+    netSeq: 0,
     held: null,
     dim: 'o'
   });
@@ -151,6 +153,7 @@ io.on('connection', socket => {
       items: new Map(),
       mobs: [],
       entities: new Map(),
+      entitySeq: 0,
       clock: null,
       created: Date.now()
     };
@@ -250,6 +253,7 @@ io.on('connection', socket => {
 
     p.x = x;
     p.y = y;
+    p.netSeq = (p.netSeq || 0) + 1;
     p.dim = String(data.dim || 'o').slice(0, 16);
     p.name = String(data.name || 'Игрок').slice(0, 20);
 
@@ -289,7 +293,7 @@ io.on('connection', socket => {
     // Надёжная отправка обновлений игрока.
     socket.to(roomId).emit(
       'player:update',
-      Object.assign({ id: socket.id }, p)
+      Object.assign({ id: socket.id, netTime: Date.now() }, p)
     );
   });
 
@@ -300,13 +304,13 @@ io.on('connection', socket => {
     const room = rooms.get(roomId);
     const p = players.get(socket.id);
     if (!room || !p || !data || typeof data !== 'object') return;
-    p.state = {
-      moving: !!data.moving,
+    p.state = Object.assign({}, p.state || {}, {
+      moving: data.moving === undefined ? !!(p.state && p.state.moving) : !!data.moving,
       mode: data.mode === 'creative' ? 'creative' : 'survival',
-      hp: Math.max(0, Math.min(100000, Number(data.hp) || 0)),
-      maxhp: Math.max(1, Math.min(100000, Number(data.maxhp) || 100)),
-      sel: Math.max(0, Math.min(100, Math.trunc(Number(data.sel) || 0)))
-    };
+      hp: data.hp === undefined ? (p.state && p.state.hp || 0) : Math.max(0, Math.min(100000, Number(data.hp) || 0)),
+      maxhp: data.maxhp === undefined ? (p.state && p.state.maxhp || 100) : Math.max(1, Math.min(100000, Number(data.maxhp) || 100)),
+      sel: data.sel === undefined ? (p.state && p.state.sel || 0) : Math.max(0, Math.min(100, Math.trunc(Number(data.sel) || 0)))
+    });
     socket.to(roomId).emit('player:state', { id: socket.id, state: p.state });
   });
 
@@ -340,6 +344,8 @@ io.on('connection', socket => {
     if (!room || room.owner !== socket.id || !Array.isArray(list)) return;
     if (!room.entities) room.entities = new Map();
     const next = new Map();
+    const snapshotSeq = (room.entitySeq || 0) + 1;
+    room.entitySeq = snapshotSeq;
     for (const raw of list.slice(0, 2500)) {
       if (!raw || typeof raw !== 'object') continue;
       const id = String(raw.id || '');
@@ -355,6 +361,8 @@ io.on('connection', socket => {
       clean.x = x;
       clean.y = y;
       clean.dim = String(raw.dim || 'o').slice(0, 16);
+      clean._netSeq = snapshotSeq;
+      clean._netTime = Date.now();
       next.set(id, clean);
     }
     room.entities = next;
@@ -393,6 +401,7 @@ io.on('connection', socket => {
     if (distance > 3.2) return;
     const dmg = Math.max(1, Math.min(80, Number(raw.dmg) || 0));
     io.to(raw.targetId).emit('pvp:damage', { dmg, from: socket.id });
+    io.to(room.id).emit('player:hitfx', { id: raw.targetId, from: socket.id });
   });
 
   socket.on('world:mobhit', hit => {
